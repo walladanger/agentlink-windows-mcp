@@ -29,6 +29,8 @@ const WINDOWS_POLICY = {
   allowWindowMutation: process.env.AGENTLINK_MCP_ALLOW_WINDOW_MUTATION === "1",
   allowClipboard: process.env.AGENTLINK_MCP_ALLOW_CLIPBOARD === "1",
   allowUiAutomation: process.env.AGENTLINK_MCP_ALLOW_UI_AUTOMATION === "1",
+  allowOpencodeRun: process.env.AGENTLINK_MCP_ALLOW_OPENCODE_RUN === "1",
+  allowTaskControl: process.env.AGENTLINK_MCP_ALLOW_TASK_CONTROL === "1",
   maxClipboardBytes: clampInt(process.env.AGENTLINK_MCP_MAX_CLIPBOARD_BYTES, 65_536, 1, 1_048_576),
 };
 const WINDOWS_AUDIT_LOG = process.env.AGENTLINK_MCP_AUDIT_LOG || join(homedir(), ".agentlink", "opencode-mcp-audit.jsonl");
@@ -38,6 +40,14 @@ function readTaskStore() {
   try { return JSON.parse(readFileSync(TASK_STORE, "utf8")); } catch { return { tasks: {} }; }
 }
 function writeTaskStore(t) { writeFileSync(TASK_STORE, JSON.stringify(t, null, 2)); }
+// Look up only the store's own entries, so ids like "__proto__" or "toString"
+// never resolve to Object.prototype.
+function getTask(store, taskId) {
+  const tasks = store?.tasks;
+  if (!tasks || typeof tasks !== "object" || !Object.hasOwn(tasks, taskId)) return undefined;
+  const task = tasks[taskId];
+  return task && typeof task === "object" ? task : undefined;
+}
 
 const string = { type: "string" };
 const definitions = [
@@ -100,6 +110,7 @@ const tools = definitions.map(([name, description, properties, required, readOnl
 const WINDOWS_TOOL_NAMES = new Set([
   "window_list", "window_focus", "clipboard_read", "clipboard_write", "ui_find", "ui_invoke",
 ]);
+const AUDITED_TOOL_NAMES = new Set([...WINDOWS_TOOL_NAMES, "opencode_run", "task_cancel"]);
 
 const output = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 
@@ -108,13 +119,26 @@ function clampInt(value, fallback, min, max) {
   return Number.isInteger(parsed) && parsed >= min ? Math.min(parsed, max) : fallback;
 }
 
-function quotePowerShell(value) {
-  return `'${String(value).replaceAll("'", "''")}'`;
+/**
+ * Embed an arbitrary string in a PowerShell script as a literal.
+ *
+ * PowerShell treats U+2018-U+201B as single quotes as well as ASCII ', so
+ * escaping only ' lets a value break out of a quoted string. Base64 has no
+ * quote characters, so the decoded value can never be parsed as code.
+ */
+export function quotePowerShell(value) {
+  const encoded = Buffer.from(String(value), "utf8").toString("base64");
+  return `([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}')))`;
+}
+
+function requirePolicy(enabled, label) {
+  if (!enabled) throw new Error(`${label} is disabled by policy.`);
 }
 
 function requireWindowsPolicy(enabled, label) {
-  if (process.platform !== "win32") throw new Error("Windows desktop tools are only available on Windows.");
+  // Check policy first so a disabled tool reports the same denial on every platform.
   if (!enabled) throw new Error(`${label} is disabled by policy.`);
+  if (process.platform !== "win32") throw new Error("Windows desktop tools are only available on Windows.");
 }
 
 function runPowerShell(script, maxOutputBytes = 262_144) {
@@ -378,6 +402,11 @@ export function buildOpencodeRunArgs(args, defaultModel = OPENCODE_DEFAULT_MODEL
   if (typeof args?.message !== "string" || !args.message.trim() || args.message.includes("\0")) {
     throw new Error("message required");
   }
+  // The message is the last argv entry; one starting with "-" could be parsed
+  // by the OpenCode CLI as an option instead of the prompt.
+  if (args.message.trimStart().startsWith("-")) {
+    throw new Error("message must not start with '-'");
+  }
   const model = args.model !== undefined ? args.model : defaultModel;
   if (model !== undefined && model !== "") {
     if (typeof model !== "string" || !SAFE_MODEL_RE.test(model)) {
@@ -456,27 +485,31 @@ async function handle(message) {
           const r = await runOpencode(["session", "list"]);
           result = r.stdout || r.stderr;
         } else if (tool.name === "opencode_run") {
+          requirePolicy(WINDOWS_POLICY.allowOpencodeRun, "OpenCode run");
           const cliArgs = buildOpencodeRunArgs(args);
           const r = await runOpencode(cliArgs, 180000);
           result = (r.stdout + (r.stderr ? "\n--- stderr ---\n" + r.stderr : "")).trim();
+          auditWindowsTool(tool.name, r.code === 0 ? "ok" : `exit ${r.code}`, args);
         } else if (tool.name === "task_status" || tool.name === "task_result") {
           if (typeof args.task_id !== "string" || !args.task_id.trim()) throw new Error("task_id required");
           const store = readTaskStore();
-          const t = store.tasks?.[args.task_id];
+          const t = getTask(store, args.task_id);
           if (!t) throw new Error("unknown task");
           result = tool.name === "task_status"
             ? `status=${t.status} repo=${t.repo} issue=${t.issue} created=${t.createdAt}` + (t.completedAt ? ` completed=${t.completedAt}` : "")
             : (t.result || t.error || "(no result yet)");
         } else if (tool.name === "task_cancel") {
+          requirePolicy(WINDOWS_POLICY.allowTaskControl, "Task control");
           if (typeof args.task_id !== "string" || !args.task_id.trim()) throw new Error("task_id required");
           const store = readTaskStore();
-          const t = store.tasks?.[args.task_id];
+          const t = getTask(store, args.task_id);
           if (!t) throw new Error("unknown task");
           if (t.status === "completed" || t.status === "failed") throw new Error("cannot cancel finished task");
           t.status = "cancelled";
           t.cancelledAt = new Date().toISOString();
           writeTaskStore(store);
           result = `task ${args.task_id} cancelled`;
+          auditWindowsTool(tool.name, "ok", args);
         } else if (tool.name === "connection_health") {
           const store = readTaskStore();
           const n = Object.keys(store.tasks || {}).length;
@@ -484,7 +517,7 @@ async function handle(message) {
         }
         return reply({ content: [{ type: "text", text: redact(result || "(no output)") }] });
       } catch (error) {
-        if (WINDOWS_TOOL_NAMES.has(toolName)) auditWindowsTool(toolName, "error", args);
+        if (AUDITED_TOOL_NAMES.has(toolName)) auditWindowsTool(toolName, "error", args);
         return reply({ isError: true, content: [{ type: "text", text: redact(error.message) }] });
       }
     }

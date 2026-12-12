@@ -9,8 +9,13 @@ A local stdio MCP server for policy-gated Windows desktop controls. It is safe t
 - `clipboard_read` / `clipboard_write` — bounded plain-text clipboard access.
 - `ui_find` — inspect allow-listed Windows UI Automation controls.
 - `ui_invoke` — invoke or toggle one matching allow-listed control.
+- `opencode_models` / `opencode_session_list` — list OpenCode models and sessions.
+- `opencode_run` — run an OpenCode task with `--auto`; disabled unless explicitly enabled.
+- `task_status` / `task_result` — read a task from the shared task store.
+- `task_cancel` — cancel a queued or running task; disabled unless explicitly enabled.
+- `connection_health` — report task store location and task count.
 
-Write operations are marked destructive in MCP metadata. Selectors are bounded and UI control types are allow-listed. Audit records omit text, title, name, and automation-ID values.
+Write operations are marked destructive in MCP metadata. Selectors are bounded and UI control types are allow-listed. Windows tools, `opencode_run` and `task_cancel` are audited; records omit text, title, name, automation-ID and message values. Values passed to PowerShell are base64-encoded, never interpolated as quoted strings.
 
 ## Local setup
 
@@ -27,6 +32,8 @@ Copy the object in `opencode.mcp.example.json` into the `mcp` object of OpenCode
 - `AGENTLINK_MCP_ALLOW_WINDOW_MUTATION`
 - `AGENTLINK_MCP_ALLOW_CLIPBOARD`
 - `AGENTLINK_MCP_ALLOW_UI_AUTOMATION`
+- `AGENTLINK_MCP_ALLOW_OPENCODE_RUN` (runs an OpenCode agent that approves its own tool calls)
+- `AGENTLINK_MCP_ALLOW_TASK_CONTROL` (allows `task_cancel`)
 
 `AGENTLINK_MCP_MAX_CLIPBOARD_BYTES` defaults to 65,536 and is capped at 1 MiB. Set `AGENTLINK_MCP_AUDIT_LOG` to choose the audit-log location.
 

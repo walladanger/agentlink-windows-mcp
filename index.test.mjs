@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { buildOpencodeRunArgs, resolveOpencodeCommand, runOpencode } from "./index.mjs";
+import { buildOpencodeRunArgs, quotePowerShell, resolveOpencodeCommand, runOpencode } from "./index.mjs";
 
 const SERVER_PATH = fileURLToPath(new URL("./index.mjs", import.meta.url));
 
@@ -76,7 +76,7 @@ test("opencode_run over stdio JSON-RPC passes & echo pwned literally via npm .cm
     const proc = spawnSync(process.execPath, [SERVER_PATH], {
       input: `${req}\n`,
       encoding: "utf8",
-      env: { ...process.env, OPENCODE_BIN: shim, OPENCODE_CWD: dir },
+      env: { ...process.env, OPENCODE_BIN: shim, OPENCODE_CWD: dir, AGENTLINK_MCP_ALLOW_OPENCODE_RUN: "1" },
       timeout: 15000,
     });
     assert.equal(proc.status, 0, proc.stderr);
@@ -99,6 +99,9 @@ test("opencode_run rejects invalid model, agent, format, and unresolvable .cmd s
   }
   assert.throws(() => buildOpencodeRunArgs({ message: "hi", format: "xml" }), /invalid format/);
   assert.throws(() => buildOpencodeRunArgs({ message: "hi\0nul" }), /message required/);
+  for (const flagLike of ["--model=evil", "-h", "  --help"]) {
+    assert.throws(() => buildOpencodeRunArgs({ message: flagLike }), /must not start with '-'/);
+  }
 
   const dir = mkdtempSync(join(tmpdir(), "opencode-mcp-badshim-"));
   try {
@@ -161,6 +164,108 @@ test("Windows clipboard and UI operations fail closed and redact sensitive audit
       const response = rpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: arguments_ } }, { AGENTLINK_MCP_AUDIT_LOG: audit });
       assert.equal(response.result.isError, true, `${name} must fail closed`);
       assert.match(response.result.content[0].text, /disabled by policy/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const QUOTE_LIKE = /['\u2018\u2019\u201A\u201B"\u201C\u201D\u201E`$]/;
+const INJECTION_PAYLOADS = [
+  "a'; Write-Output INJECTED; '",
+  "a\u2019 + (Write-Output INJECTED) + \u2019",
+  "a\u2018; Write-Output INJECTED; \u2018",
+  "a\u201A$(Write-Output INJECTED)\u201B",
+  "a\u201C; Write-Output INJECTED; \u201D",
+  "line1\nline2 `$env:PATH",
+];
+
+test("quotePowerShell never emits a quote-like character from the value", () => {
+  for (const payload of INJECTION_PAYLOADS) {
+    const quoted = quotePowerShell(payload);
+    const inner = quoted.match(/FromBase64String\('([A-Za-z0-9+/=]*)'\)/);
+    assert.ok(inner, `unexpected shape: ${quoted}`);
+    assert.doesNotMatch(inner[1], QUOTE_LIKE);
+    assert.equal(Buffer.from(inner[1], "base64").toString("utf8"), payload);
+  }
+});
+
+function findPwsh() {
+  const candidates = [process.env.PWSH_PATH, "pwsh", "powershell.exe"].filter(Boolean);
+  for (const candidate of candidates) {
+    const probe = spawnSync(candidate, ["-NoProfile", "-NonInteractive", "-Command", "1"], { encoding: "utf8" });
+    if (probe.status === 0) return candidate;
+  }
+  return null;
+}
+
+test("PowerShell treats Unicode quotes as quotes, so ASCII-only escaping is injectable", (t) => {
+  const pwsh = findPwsh();
+  if (!pwsh) return t.skip("PowerShell not available");
+  const legacyQuote = (value) => `'${String(value).replaceAll("'", "''")}'`; // pre-fix quotePowerShell
+  const script = `$t = 'My Window'; $null = $t.IndexOf(${legacyQuote("a\u2019 + (Write-Host INJECTED) + \u2019")})`;
+  const r = spawnSync(pwsh, ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8" });
+  assert.match(r.stdout, /INJECTED/, "this runtime does not reproduce the original bug");
+});
+
+test("quotePowerShell round-trips Unicode-quote injection payloads as literal text", (t) => {
+  const pwsh = findPwsh();
+  if (!pwsh) return t.skip("PowerShell not available");
+  for (const payload of INJECTION_PAYLOADS) {
+    const script = `$v = ${quotePowerShell(payload)}; [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($v))`;
+    const r = spawnSync(pwsh, ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.doesNotMatch(r.stdout, /INJECTED/);
+    assert.equal(Buffer.from(r.stdout.trim(), "base64").toString("utf8"), payload);
+  }
+});
+
+test("opencode_run and task_cancel are disabled by default and audited", () => {
+  const dir = mkdtempSync(join(tmpdir(), "opencode-mcp-gate-"));
+  try {
+    const audit = join(dir, "audit.jsonl");
+    const store = join(dir, "tasks.json");
+    writeFileSync(store, JSON.stringify({ tasks: { t1: { status: "running" } } }), "utf8");
+    const env = { AGENTLINK_MCP_AUDIT_LOG: audit, GTQ_TASK_STORE: store, OPENCODE_BIN: join(dir, "missing-opencode") };
+    const run = rpc({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "opencode_run", arguments: { message: "secret prompt" } } }, env);
+    assert.equal(run.result.isError, true);
+    assert.match(run.result.content[0].text, /disabled by policy/);
+    const cancel = rpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "task_cancel", arguments: { task_id: "t1" } } }, env);
+    assert.equal(cancel.result.isError, true);
+    assert.match(cancel.result.content[0].text, /disabled by policy/);
+    assert.equal(JSON.parse(readFileSync(store, "utf8")).tasks.t1.status, "running");
+    const auditText = readFileSync(audit, "utf8");
+    assert.match(auditText, /"tool":"opencode_run","status":"error"/);
+    assert.match(auditText, /"tool":"task_cancel","status":"error"/);
+    assert.doesNotMatch(auditText, /secret prompt/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("task tools ignore prototype keys such as __proto__", () => {
+  const dir = mkdtempSync(join(tmpdir(), "opencode-mcp-proto-"));
+  try {
+    const store = join(dir, "tasks.json");
+    writeFileSync(store, JSON.stringify({ tasks: {} }), "utf8");
+    const env = { GTQ_TASK_STORE: store, AGENTLINK_MCP_ALLOW_TASK_CONTROL: "1", AGENTLINK_MCP_AUDIT_LOG: join(dir, "audit.jsonl") };
+    const requests = [
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "task_cancel", arguments: { task_id: "__proto__" } } },
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "task_status", arguments: { task_id: "toString" } } },
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "task_result", arguments: { task_id: "constructor" } } },
+    ];
+    const proc = spawnSync(process.execPath, [SERVER_PATH], {
+      input: requests.map((r) => JSON.stringify(r)).join("\n") + "\n",
+      encoding: "utf8",
+      env: { ...process.env, ...env },
+      timeout: 15_000,
+    });
+    assert.equal(proc.status, 0, proc.stderr);
+    const responses = proc.stdout.trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(responses.length, 3);
+    for (const response of responses) {
+      assert.equal(response.result.isError, true);
+      assert.match(response.result.content[0].text, /unknown task/);
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
